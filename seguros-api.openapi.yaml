@@ -1,0 +1,964 @@
+openapi: 3.0.3
+info:
+  title: API de Seguros Aurora (escenario ficticio)
+  version: 1.0.0
+  description: |
+    API REST de la aseguradora ficticia **Seguros Aurora** para seguros de **Auto** y **Hogar**.
+    Cubre cotización, emisión de pólizas, cancelación y gestión de siniestros.
+
+    ## Reglas de negocio (base para casos de prueba)
+
+    ### Cotización (RN-COT)
+    - RN-COT-01: El solicitante debe tener entre 18 y 80 años a la fecha de la cotización.
+    - RN-COT-02: Auto: el año del vehículo debe ser mayor o igual a (año actual - 20). Vehículos más antiguos se rechazan con 422.
+    - RN-COT-03: Auto: `vehicle.insuredValue` debe estar entre 3,000 y 150,000 USD.
+    - RN-COT-04: Hogar: `property.insuredValue` debe estar entre 20,000 y 1,000,000 USD.
+    - RN-COT-05: Prima base Auto = 4% del valor asegurado. Hogar = 0.5% del valor asegurado.
+    - RN-COT-06: Recargo del 25% si el conductor tiene menos de 25 años (solo Auto).
+    - RN-COT-07: Recargo del 15% si `claimsLast5Years` es 2 o más.
+    - RN-COT-08: Descuento del 10% si se elige `paymentFrequency` = ANNUAL.
+    - RN-COT-09: Coberturas adicionales: THEFT +3%, GLASS +1%, NATURAL_DISASTER +2% (sobre la prima base).
+    - RN-COT-10: Una cotización vence a los 15 días (`expiresAt`). Una cotización vencida no puede emitirse.
+    - RN-COT-11: Si `claimsLast5Years` es mayor que 4, la cotización se rechaza con 422 (riesgo no asegurable).
+
+    ### Pólizas (RN-POL)
+    - RN-POL-01: Solo se emite una póliza desde una cotización en estado QUOTED y vigente.
+    - RN-POL-02: Una cotización genera como máximo una póliza (reemisión devuelve 409).
+    - RN-POL-03: `startDate` no puede ser anterior a hoy ni posterior a 60 días desde hoy.
+    - RN-POL-04: La vigencia es siempre de 12 meses.
+    - RN-POL-05: Estados: PENDING_PAYMENT -> ACTIVE -> CANCELLED | EXPIRED. No se permiten otras transiciones.
+    - RN-POL-06: Solo se puede modificar contacto (email, phone, address) y coberturas adicionales en una póliza ACTIVE.
+    - RN-POL-07: Cancelación: reembolso prorrateado por días no consumidos menos 10% de penalidad. Si la cancelan dentro de los primeros 15 días desde `startDate`, no hay penalidad.
+    - RN-POL-08: No se puede cancelar una póliza con siniestros en estado UNDER_REVIEW o APPROVED.
+    - RN-POL-09: Una póliza CANCELLED o EXPIRED es de solo lectura.
+
+    ### Siniestros (RN-SIN)
+    - RN-SIN-01: Solo se reporta un siniestro sobre una póliza ACTIVE.
+    - RN-SIN-02: `incidentDate` debe estar dentro de la vigencia de la póliza y no ser futura.
+    - RN-SIN-03: El siniestro debe reportarse dentro de 30 días desde `incidentDate`. Si no, 422.
+    - RN-SIN-04: `claimedAmount` no puede superar el valor asegurado de la póliza.
+    - RN-SIN-05: La cobertura del siniestro (`coverageType`) debe estar contratada en la póliza.
+    - RN-SIN-06: Deducible: Auto 500 USD, Hogar 300 USD. Pago = min(claimedAmount aprobado, valor asegurado) - deducible.
+    - RN-SIN-07: Estados: SUBMITTED -> UNDER_REVIEW -> APPROVED | REJECTED -> PAID (solo desde APPROVED).
+    - RN-SIN-08: Siniestros con `claimedAmount` mayor a 10,000 USD requieren al menos 2 documentos adjuntos para pasar a UNDER_REVIEW.
+    - RN-SIN-09: Solo un usuario con rol ADJUSTER cambia el estado de un siniestro.
+    - RN-SIN-10: Se permite máximo 1 siniestro abierto (SUBMITTED o UNDER_REVIEW) por póliza y tipo de cobertura.
+
+    ## Convenciones transversales
+    - Formato de fechas: ISO 8601 (`YYYY-MM-DD` para fechas, `date-time` UTC para marcas de tiempo).
+    - Moneda: siempre USD, con 2 decimales.
+    - Los POST de creación aceptan el header `Idempotency-Key` (UUID). Repetir la misma clave con el mismo cuerpo devuelve la respuesta original. La misma clave con cuerpo distinto devuelve 409.
+    - Errores con formato RFC 7807 (`application/problem+json`).
+    - Límite de 100 solicitudes por minuto por cliente. Al excederlo: 429 con `Retry-After`.
+    - Paginación: `page` (desde 1) y `pageSize` (1 a 100, por defecto 20).
+  contact:
+    name: Equipo de Integración Aurora
+    email: integracion@seguros-aurora.example
+servers:
+  - url: https://api.seguros-aurora.example/v1
+    description: Producción (ficticio)
+  - url: https://api-test.seguros-aurora.example/v1
+    description: Pruebas (ficticio)
+security:
+  - bearerAuth: []
+tags:
+  - name: Quotes
+    description: Cotizaciones
+  - name: Policies
+    description: Emisión y gestión de pólizas
+  - name: Claims
+    description: Siniestros
+
+paths:
+  /quotes:
+    post:
+      tags: [Quotes]
+      operationId: createQuote
+      summary: Crear una cotización
+      description: Calcula la prima según RN-COT. Requiere scope `quotes:write`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuoteRequest'
+            examples:
+              auto:
+                summary: Cotización de Auto (conductor joven)
+                value:
+                  productType: AUTO
+                  applicant:
+                    firstName: Lucía
+                    lastName: Mora
+                    nationalId: "1-1234-5678"
+                    birthDate: "2002-03-14"
+                    email: lucia.mora@example.com
+                    phone: "+50688887777"
+                  vehicle:
+                    plate: ABC123
+                    make: Toyota
+                    model: Corolla
+                    year: 2021
+                    insuredValue: 18000.00
+                  claimsLast5Years: 0
+                  paymentFrequency: MONTHLY
+                  additionalCoverages: [THEFT, GLASS]
+              hogar:
+                summary: Cotización de Hogar
+                value:
+                  productType: HOME
+                  applicant:
+                    firstName: Carlos
+                    lastName: Rojas
+                    nationalId: "2-0456-0789"
+                    birthDate: "1980-11-02"
+                    email: carlos.rojas@example.com
+                    phone: "+50670001111"
+                  property:
+                    address:
+                      street: Calle 5, casa 12
+                      city: Heredia
+                      province: Heredia
+                      postalCode: "40101"
+                    constructionYear: 2010
+                    insuredValue: 120000.00
+                  claimsLast5Years: 1
+                  paymentFrequency: ANNUAL
+                  additionalCoverages: [NATURAL_DISASTER]
+      responses:
+        '201':
+          description: Cotización creada
+          headers:
+            Location:
+              schema: { type: string }
+              description: URL del recurso creado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Quote'
+              examples:
+                auto:
+                  value:
+                    quoteId: "Q-20250115-000123"
+                    status: QUOTED
+                    productType: AUTO
+                    premium:
+                      basePremium: 720.00
+                      surcharges: 180.00
+                      additionalCoveragesCost: 28.80
+                      discounts: 0.00
+                      totalAnnualPremium: 928.80
+                      installmentAmount: 77.40
+                      currency: USD
+                    createdAt: "2025-01-15T14:00:00Z"
+                    expiresAt: "2025-01-30T14:00:00Z"
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /quotes/{quoteId}:
+    get:
+      tags: [Quotes]
+      operationId: getQuote
+      summary: Consultar una cotización
+      description: Requiere scope `quotes:read`. Una cotización vencida devuelve 200 con `status` = EXPIRED.
+      parameters:
+        - $ref: '#/components/parameters/QuoteId'
+      responses:
+        '200':
+          description: Cotización encontrada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Quote'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /policies:
+    post:
+      tags: [Policies]
+      operationId: issuePolicy
+      summary: Emitir una póliza desde una cotización
+      description: Aplica RN-POL-01 a RN-POL-04. Requiere scope `policies:write`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyIssueRequest'
+            example:
+              quoteId: "Q-20250115-000123"
+              startDate: "2025-02-01"
+              paymentMethod:
+                type: CREDIT_CARD
+                tokenizedCard: "tok_4f9a1c2b7d"
+              acceptedTerms: true
+      responses:
+        '201':
+          description: Póliza emitida en estado PENDING_PAYMENT
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Policies]
+      operationId: listPolicies
+      summary: Listar pólizas con filtros y paginación
+      description: Requiere scope `policies:read`. Los resultados se ordenan por `createdAt` descendente.
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/PolicyStatus' }
+        - name: productType
+          in: query
+          schema: { $ref: '#/components/schemas/ProductType' }
+        - name: nationalId
+          in: query
+          description: Cédula del titular (coincidencia exacta).
+          schema: { type: string }
+        - name: startDateFrom
+          in: query
+          schema: { type: string, format: date }
+        - name: startDateTo
+          in: query
+          schema: { type: string, format: date }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Página de pólizas (puede estar vacía)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyPage'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /policies/{policyId}:
+    get:
+      tags: [Policies]
+      operationId: getPolicy
+      summary: Consultar una póliza
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Póliza encontrada
+          headers:
+            ETag:
+              schema: { type: string }
+              description: Versión del recurso para control de concurrencia.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Policies]
+      operationId: updatePolicy
+      summary: Modificar contacto o coberturas adicionales
+      description: |
+        Aplica RN-POL-06 y RN-POL-09. Requiere el header `If-Match` con el ETag vigente.
+        Al agregar una cobertura, la prima se recalcula de forma prorrateada.
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: '#/components/schemas/PolicyUpdate'
+            example:
+              contact:
+                email: nuevo.correo@example.com
+              additionalCoverages: [THEFT, GLASS, NATURAL_DISASTER]
+      responses:
+        '200':
+          description: Póliza actualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412':
+          description: El ETag enviado en `If-Match` no coincide con la versión actual.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '428':
+          description: Falta el header `If-Match`.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /policies/{policyId}/cancellation:
+    post:
+      tags: [Policies]
+      operationId: cancelPolicy
+      summary: Cancelar una póliza
+      description: Aplica RN-POL-07 y RN-POL-08. Requiere scope `policies:write`.
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancellationRequest'
+            example:
+              reason: CUSTOMER_REQUEST
+              effectiveDate: "2025-03-10"
+              comments: Vendí el vehículo.
+      responses:
+        '200':
+          description: Póliza cancelada con detalle del reembolso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancellationResult'
+              example:
+                policyId: "POL-2025-000045"
+                status: CANCELLED
+                effectiveDate: "2025-03-10"
+                refund:
+                  unconsumedPremium: 760.00
+                  penalty: 76.00
+                  refundAmount: 684.00
+                  currency: USD
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /policies/{policyId}/claims:
+    get:
+      tags: [Claims]
+      operationId: listPolicyClaims
+      summary: Listar los siniestros de una póliza
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/ClaimStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Página de siniestros
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimPage'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /claims:
+    post:
+      tags: [Claims]
+      operationId: submitClaim
+      summary: Reportar un siniestro
+      description: Aplica RN-SIN-01 a RN-SIN-05 y RN-SIN-10. Requiere scope `claims:write`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimRequest'
+            example:
+              policyId: "POL-2025-000045"
+              coverageType: COLLISION
+              incidentDate: "2025-02-20"
+              description: Colisión trasera en semáforo, daños en parachoques y baúl.
+              claimedAmount: 3200.00
+              location:
+                address: Ruta 1, km 12, San José
+                latitude: 9.9333
+                longitude: -84.0833
+      responses:
+        '201':
+          description: Siniestro registrado en estado SUBMITTED
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Claim'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /claims/{claimId}:
+    get:
+      tags: [Claims]
+      operationId: getClaim
+      summary: Consultar un siniestro
+      parameters:
+        - $ref: '#/components/parameters/ClaimId'
+      responses:
+        '200':
+          description: Siniestro encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Claim'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /claims/{claimId}/documents:
+    post:
+      tags: [Claims]
+      operationId: uploadClaimDocument
+      summary: Adjuntar un documento a un siniestro
+      description: |
+        Formatos permitidos: PDF, JPEG, PNG. Tamaño máximo por archivo: 5 MB.
+        Máximo 10 documentos por siniestro. Solo se permite mientras el siniestro esté en SUBMITTED o UNDER_REVIEW.
+      parameters:
+        - $ref: '#/components/parameters/ClaimId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, documentType]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                documentType:
+                  type: string
+                  enum: [POLICE_REPORT, PHOTO, REPAIR_QUOTE, INVOICE, OTHER]
+      responses:
+        '201':
+          description: Documento adjuntado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClaimDocument'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413':
+          description: El archivo supera 5 MB.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /claims/{claimId}/status:
+    put:
+      tags: [Claims]
+      operationId: changeClaimStatus
+      summary: Cambiar el estado de un siniestro (solo ADJUSTER)
+      description: Aplica RN-SIN-06 a RN-SIN-09. Requiere scope `claims:adjust` y rol ADJUSTER.
+      parameters:
+        - $ref: '#/components/parameters/ClaimId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimStatusChange'
+            examples:
+              aprobar:
+                value:
+                  status: APPROVED
+                  approvedAmount: 2900.00
+                  comments: Daños verificados por el taller.
+              rechazar:
+                value:
+                  status: REJECTED
+                  rejectionReason: NOT_COVERED
+                  comments: La cobertura no está contratada.
+      responses:
+        '200':
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Claim'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT emitido por OAuth 2.0 (client credentials). Scopes: quotes:read, quotes:write,
+        policies:read, policies:write, claims:read, claims:write, claims:adjust.
+        Token ausente o vencido: 401. Scope o rol insuficiente: 403.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: UUID v4 generado por el cliente.
+      schema: { type: string, format: uuid }
+    QuoteId:
+      name: quoteId
+      in: path
+      required: true
+      description: "Formato: Q-YYYYMMDD-NNNNNN"
+      schema: { type: string, pattern: '^Q-\d{8}-\d{6}$' }
+    PolicyId:
+      name: policyId
+      in: path
+      required: true
+      description: "Formato: POL-YYYY-NNNNNN"
+      schema: { type: string, pattern: '^POL-\d{4}-\d{6}$' }
+    ClaimId:
+      name: claimId
+      in: path
+      required: true
+      description: "Formato: CLM-YYYY-NNNNNN"
+      schema: { type: string, pattern: '^CLM-\d{4}-\d{6}$' }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSize:
+      name: pageSize
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  schemas:
+    ProductType:
+      type: string
+      enum: [AUTO, HOME]
+    PaymentFrequency:
+      type: string
+      enum: [MONTHLY, QUARTERLY, ANNUAL]
+    AdditionalCoverage:
+      type: string
+      enum: [THEFT, GLASS, NATURAL_DISASTER]
+    PolicyStatus:
+      type: string
+      enum: [PENDING_PAYMENT, ACTIVE, CANCELLED, EXPIRED]
+    ClaimStatus:
+      type: string
+      enum: [SUBMITTED, UNDER_REVIEW, APPROVED, REJECTED, PAID]
+    CoverageType:
+      type: string
+      description: Coberturas base y adicionales. COLLISION y LIABILITY aplican a AUTO; FIRE y WATER_DAMAGE a HOME.
+      enum: [COLLISION, LIABILITY, FIRE, WATER_DAMAGE, THEFT, GLASS, NATURAL_DISASTER]
+
+    Address:
+      type: object
+      required: [street, city, province, postalCode]
+      properties:
+        street: { type: string, minLength: 5, maxLength: 120 }
+        city: { type: string, minLength: 2, maxLength: 60 }
+        province: { type: string, minLength: 2, maxLength: 60 }
+        postalCode: { type: string, pattern: '^\d{5}$' }
+
+    Applicant:
+      type: object
+      required: [firstName, lastName, nationalId, birthDate, email, phone]
+      properties:
+        firstName: { type: string, minLength: 2, maxLength: 50 }
+        lastName: { type: string, minLength: 2, maxLength: 50 }
+        nationalId:
+          type: string
+          pattern: '^\d-\d{4}-\d{4}$'
+          description: "Cédula con formato 9-9999-9999."
+        birthDate: { type: string, format: date }
+        email: { type: string, format: email, maxLength: 120 }
+        phone:
+          type: string
+          pattern: '^\+\d{8,15}$'
+          description: Formato E.164.
+
+    Vehicle:
+      type: object
+      required: [plate, make, model, year, insuredValue]
+      properties:
+        plate: { type: string, pattern: '^[A-Z0-9]{5,7}$' }
+        make: { type: string, minLength: 2, maxLength: 40 }
+        model: { type: string, minLength: 1, maxLength: 40 }
+        year: { type: integer, minimum: 1990, maximum: 2100 }
+        insuredValue: { type: number, format: double, minimum: 3000, maximum: 150000 }
+
+    Property:
+      type: object
+      required: [address, constructionYear, insuredValue]
+      properties:
+        address: { $ref: '#/components/schemas/Address' }
+        constructionYear: { type: integer, minimum: 1900, maximum: 2100 }
+        insuredValue: { type: number, format: double, minimum: 20000, maximum: 1000000 }
+
+    QuoteRequest:
+      type: object
+      required: [productType, applicant, claimsLast5Years, paymentFrequency]
+      description: |
+        Si `productType` = AUTO, `vehicle` es obligatorio y `property` no debe enviarse.
+        Si `productType` = HOME, `property` es obligatorio y `vehicle` no debe enviarse.
+      properties:
+        productType: { $ref: '#/components/schemas/ProductType' }
+        applicant: { $ref: '#/components/schemas/Applicant' }
+        vehicle: { $ref: '#/components/schemas/Vehicle' }
+        property: { $ref: '#/components/schemas/Property' }
+        claimsLast5Years: { type: integer, minimum: 0, maximum: 20 }
+        paymentFrequency: { $ref: '#/components/schemas/PaymentFrequency' }
+        additionalCoverages:
+          type: array
+          maxItems: 3
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/AdditionalCoverage' }
+
+    Premium:
+      type: object
+      properties:
+        basePremium: { type: number, format: double }
+        surcharges: { type: number, format: double }
+        additionalCoveragesCost: { type: number, format: double }
+        discounts: { type: number, format: double }
+        totalAnnualPremium: { type: number, format: double }
+        installmentAmount:
+          type: number
+          format: double
+          description: Total anual dividido entre 12 (MONTHLY), 4 (QUARTERLY) o 1 (ANNUAL).
+        currency: { type: string, enum: [USD] }
+
+    Quote:
+      type: object
+      properties:
+        quoteId: { type: string }
+        status: { type: string, enum: [QUOTED, EXPIRED, ISSUED] }
+        productType: { $ref: '#/components/schemas/ProductType' }
+        premium: { $ref: '#/components/schemas/Premium' }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+
+    PaymentMethod:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [CREDIT_CARD, BANK_TRANSFER] }
+        tokenizedCard:
+          type: string
+          description: Obligatorio si type = CREDIT_CARD. Nunca se aceptan números de tarjeta en claro.
+        bankAccountIban:
+          type: string
+          description: Obligatorio si type = BANK_TRANSFER.
+
+    PolicyIssueRequest:
+      type: object
+      required: [quoteId, startDate, paymentMethod, acceptedTerms]
+      properties:
+        quoteId: { type: string, pattern: '^Q-\d{8}-\d{6}$' }
+        startDate: { type: string, format: date }
+        paymentMethod: { $ref: '#/components/schemas/PaymentMethod' }
+        acceptedTerms:
+          type: boolean
+          description: Debe ser true. Si es false, 422.
+
+    Policy:
+      type: object
+      properties:
+        policyId: { type: string }
+        quoteId: { type: string }
+        status: { $ref: '#/components/schemas/PolicyStatus' }
+        productType: { $ref: '#/components/schemas/ProductType' }
+        holder: { $ref: '#/components/schemas/Applicant' }
+        startDate: { type: string, format: date }
+        endDate: { type: string, format: date }
+        insuredValue: { type: number, format: double }
+        coverages:
+          type: array
+          items: { $ref: '#/components/schemas/CoverageType' }
+        premium: { $ref: '#/components/schemas/Premium' }
+        deductible: { type: number, format: double }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PolicyUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        contact:
+          type: object
+          properties:
+            email: { type: string, format: email }
+            phone: { type: string, pattern: '^\+\d{8,15}$' }
+            address: { $ref: '#/components/schemas/Address' }
+        additionalCoverages:
+          type: array
+          uniqueItems: true
+          maxItems: 3
+          items: { $ref: '#/components/schemas/AdditionalCoverage' }
+
+    PolicyPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Policy' }
+        page: { type: integer }
+        pageSize: { type: integer }
+        totalItems: { type: integer }
+        totalPages: { type: integer }
+
+    CancellationRequest:
+      type: object
+      required: [reason, effectiveDate]
+      properties:
+        reason:
+          type: string
+          enum: [CUSTOMER_REQUEST, NON_PAYMENT, ASSET_SOLD, FRAUD_SUSPECTED]
+        effectiveDate:
+          type: string
+          format: date
+          description: No puede ser anterior a hoy ni posterior a `endDate`.
+        comments: { type: string, maxLength: 500 }
+
+    CancellationResult:
+      type: object
+      properties:
+        policyId: { type: string }
+        status: { $ref: '#/components/schemas/PolicyStatus' }
+        effectiveDate: { type: string, format: date }
+        refund:
+          type: object
+          properties:
+            unconsumedPremium: { type: number, format: double }
+            penalty: { type: number, format: double }
+            refundAmount: { type: number, format: double }
+            currency: { type: string, enum: [USD] }
+
+    Location:
+      type: object
+      properties:
+        address: { type: string, maxLength: 200 }
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+
+    ClaimRequest:
+      type: object
+      required: [policyId, coverageType, incidentDate, description, claimedAmount]
+      properties:
+        policyId: { type: string, pattern: '^POL-\d{4}-\d{6}$' }
+        coverageType: { $ref: '#/components/schemas/CoverageType' }
+        incidentDate: { type: string, format: date }
+        description: { type: string, minLength: 20, maxLength: 2000 }
+        claimedAmount: { type: number, format: double, minimum: 0.01 }
+        location: { $ref: '#/components/schemas/Location' }
+
+    ClaimDocument:
+      type: object
+      properties:
+        documentId: { type: string, format: uuid }
+        documentType: { type: string }
+        fileName: { type: string }
+        contentType: { type: string, enum: [application/pdf, image/jpeg, image/png] }
+        sizeBytes: { type: integer }
+        uploadedAt: { type: string, format: date-time }
+
+    Claim:
+      type: object
+      properties:
+        claimId: { type: string }
+        policyId: { type: string }
+        status: { $ref: '#/components/schemas/ClaimStatus' }
+        coverageType: { $ref: '#/components/schemas/CoverageType' }
+        incidentDate: { type: string, format: date }
+        description: { type: string }
+        claimedAmount: { type: number, format: double }
+        approvedAmount: { type: number, format: double, nullable: true }
+        deductible: { type: number, format: double }
+        payoutAmount:
+          type: number
+          format: double
+          nullable: true
+          description: Se calcula según RN-SIN-06 al aprobar.
+        documents:
+          type: array
+          items: { $ref: '#/components/schemas/ClaimDocument' }
+        history:
+          type: array
+          items:
+            type: object
+            properties:
+              status: { $ref: '#/components/schemas/ClaimStatus' }
+              changedAt: { type: string, format: date-time }
+              changedBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    ClaimPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Claim' }
+        page: { type: integer }
+        pageSize: { type: integer }
+        totalItems: { type: integer }
+        totalPages: { type: integer }
+
+    ClaimStatusChange:
+      type: object
+      required: [status]
+      description: |
+        `approvedAmount` es obligatorio si status = APPROVED y no puede superar `claimedAmount`.
+        `rejectionReason` es obligatorio si status = REJECTED.
+      properties:
+        status: { $ref: '#/components/schemas/ClaimStatus' }
+        approvedAmount: { type: number, format: double, minimum: 0.01 }
+        rejectionReason:
+          type: string
+          enum: [NOT_COVERED, LATE_REPORT, INSUFFICIENT_EVIDENCE, FRAUD_SUSPECTED]
+        comments: { type: string, maxLength: 500 }
+
+    Problem:
+      type: object
+      description: RFC 7807
+      required: [type, title, status]
+      properties:
+        type: { type: string, example: "https://api.seguros-aurora.example/errors/quote-expired" }
+        title: { type: string, example: Cotización vencida }
+        status: { type: integer, example: 422 }
+        detail: { type: string }
+        instance: { type: string }
+        code:
+          type: string
+          description: Código de negocio estable, por ejemplo RN-COT-10.
+        errors:
+          type: array
+          description: Detalle por campo en errores de validación.
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
+
+  responses:
+    BadRequest:
+      description: JSON mal formado, campo faltante, tipo o formato inválido, o parámetro fuera de rango.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Token ausente, inválido o vencido.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Scope o rol insuficiente, o el recurso pertenece a otro cliente.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: El recurso no existe.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: Estado incompatible, duplicado o Idempotency-Key reutilizada con otro cuerpo.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnsupportedMediaType:
+      description: Content-Type no soportado.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnprocessableEntity:
+      description: La solicitud es válida en formato, pero viola una regla de negocio (campo `code` con el RN-xxx).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://api.seguros-aurora.example/errors/quote-expired
+            title: Cotización vencida
+            status: 422
+            detail: La cotización Q-20250101-000010 venció el 2025-01-16.
+            code: RN-COT-10
+    TooManyRequests:
+      description: Se superó el límite de 100 solicitudes por minuto.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Segundos de espera.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InternalError:
+      description: Error inesperado del servidor.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
